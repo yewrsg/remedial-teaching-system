@@ -538,7 +538,8 @@ def match_attachments(files, tables, teachers, students, minutes=10):
                 fid = drive_file_id(part)
                 if fid:
                     refs.setdefault(fid, []).append({"工作表": sheet, "列": row_no, "資料": describe_row(r),
-                                                     "教師": r.get(TEACHER_COL, ""), "網址": part.split(": ", 1)[-1]})
+                                                     "教師": r.get(TEACHER_COL, ""), "網址": part.split(": ", 1)[-1],
+                                                     "上傳": part.startswith("檔案: ")})
     when = {f["id"]: pd.Timestamp(f["createdTime"]).tz_convert("Asia/Taipei") for f in files}
     known = [f for f in files if f["id"] in refs]
     orphans = []
@@ -559,7 +560,7 @@ def match_attachments(files, tables, teachers, students, minutes=10):
         })
     ids = {f["id"] for f in files}
     missing = [{"工作表": x["工作表"], "列": x["列"], "紀錄": x["資料"], "連結": x["網址"]}
-               for fid, items in refs.items() if fid not in ids for x in items]
+               for fid, items in refs.items() if fid not in ids for x in items if x["上傳"]]
     return orphans, missing
 
 def render_file_matcher():
@@ -897,7 +898,7 @@ except Exception as e:
 # ==========================================
 @st.cache_resource
 def _get_data_store():
-    return {"data": {}, "ver": {}, "lock": threading.Lock()}
+    return {"data": {}, "ver": {}, "lock": threading.RLock()}
 
 def _normalize_dates(df):
     """日期一律整理成 YYYY/MM/DD（儲存格可能是日期格式、文字或序號）"""
@@ -992,10 +993,29 @@ def auto_backup(worksheet, strict=False):
         if strict:   # 整張覆寫前一定要有備份
             raise RuntimeError(f"自動備份失敗，為保護資料已取消寫入：{e}")
 
+PREWRITE_KEEP = 10
+
+def backup_before_overwrite(worksheet):
+    """整張覆寫前「每一次」都另存一份（每張表保留最近 10 份）。備份失敗就不寫入"""
+    book = _book()
+    prefix = f"PreWrite_{worksheet}_"
+    title = prefix + now_tw().strftime("%Y%m%d_%H%M%S_%f")
+    try:
+        book.worksheet(worksheet).duplicate(new_sheet_name=title)
+    except Exception as e:
+        raise RuntimeError(f"覆寫前備份失敗，為保護資料已取消寫入：{e}")
+    try:
+        for t in sorted(w.title for w in book.worksheets() if w.title.startswith(prefix))[:-PREWRITE_KEEP]:
+            book.del_worksheet(book.worksheet(t))
+    except Exception as e:
+        log_action("清理舊備份失敗", worksheet, str(e), flush=False)
+
 def write_sheet(worksheet, df):
     """整張覆寫：只給「系統設定」與「名單」使用。先寫入再裁掉多餘列，不會先清空"""
     with _get_data_store()["lock"]:
-        auto_backup(worksheet, strict=True)
+        if df.empty and worksheet in ("Users", "Students", "Warning_Students", "Settings"):
+            raise ValueError(f"新資料是空的，為保護資料不覆寫 {worksheet}")
+        backup_before_overwrite(worksheet)
         ws = _book().worksheet(worksheet)
         old_rows = max(ws.row_count - 1, 0)
         values = [[str(c) for c in df.columns]] + [[_cell(v) for v in r] for r in df.itertuples(index=False, name=None)]
@@ -1128,30 +1148,55 @@ def upgrade_record_sheets():
             _invalidate(name)
     return filled
 
-def build_recovery_rows(up, current):
-    """把復原清單轉成扶助紀錄；已匯入過或老師已自行補登的會略過"""
-    need = ["學生姓名", "授課科目", "輔導日期", "教學內容摘要", LINK_COL]
+def build_recovery_rows(up, current, students=None, diag_date=""):
+    """把復原清單／老師填寫表轉成扶助紀錄。必填欄位不齊的列不匯入；已存在的略過"""
+    need = ["指導教師(核對用)" if "指導教師(核對用)" in up.columns else TEACHER_COL,
+            "授課科目", "學生姓名", "輔導日期", "教學內容摘要", "佐證資料連結"]
     missing = [c for c in need if c not in up.columns]
     if missing:
-        raise ValueError(f"復原清單缺少欄位：{missing}")
-    up = _normalize_dates(up.dropna(subset=["學生姓名", LINK_COL]).copy())
+        raise ValueError(f"清單缺少欄位：{missing}")
+    teacher_col = need[0]
+    up = _normalize_dates(up.copy())
     def key(r):
-        return tuple(_norm_cell(r.get(c)) for c in need[:4])
+        return tuple(_norm_cell(r.get(c)) for c in ["學生姓名", "授課科目", "輔導日期", "教學內容摘要"])
+    # 同一學生、科目、日期、摘要的多列視為同一筆，附件合併
+    merged = {}
+    for _, r in up.iterrows():
+        complete = all(_norm_cell(r.get(c)) for c in ["授課科目", "學生姓名", "輔導日期", "教學內容摘要"])
+        valid_date = pd.notna(pd.to_datetime(_norm_cell(r.get("輔導日期")), format="%Y/%m/%d", errors="coerce"))
+        # 舊版復原清單有同步編號，內容原本就完整；老師填寫表則要求指導教師與附件
+        if not complete or not valid_date or _norm_cell(r.get("授課科目")) not in SUP_SUBJECTS:
+            continue
+        if not _norm_cell(r.get(LINK_COL)) and not (_norm_cell(r.get(teacher_col)) and _norm_cell(r.get("佐證資料連結"))):
+            continue
+        k = key(r) + (_norm_cell(r.get(LINK_COL)),)
+        rec = merged.setdefault(k, dict(r))
+        links = [x for v in (rec.get("佐證資料連結"), r.get("佐證資料連結")) for x in _norm_cell(v).split(" / ") if x]
+        rec["佐證資料連結"] = " / ".join(dict.fromkeys(links))
     ids = {_norm_cell(v) for v in current[ID_COL]} if ID_COL in current.columns else set()
     keys = {key(r) for _, r in current.iterrows() if not _norm_cell(r.get(ID_COL)).startswith("REC-")}
+    scores = {}
+    if students is not None:
+        for _, r in students.iterrows():
+            for sub in SUP_SUBJECTS:
+                scores[(_norm_cell(r.get("學生姓名")), sub)] = r.get(f"{sub}_成績", "")
     rows = []
-    for _, r in up.iterrows():
-        # 紀錄編號由同步編號固定推算，同一份清單匯入兩次也不會重複
-        rid = "REC-" + hashlib.sha1(_norm_cell(r[LINK_COL]).encode()).hexdigest()[:24]
-        if rid in ids or key(r) in keys:
+    for k, r in merged.items():
+        # 紀錄編號由內容固定推算，同一份清單匯入兩次也不會重複
+        seed = k[4] or "|".join(k[:4])
+        rid = "REC-" + hashlib.sha1(seed.encode()).hexdigest()[:24]
+        if rid in ids or k[:4] in keys:
             continue
         rec = {c: _cell(r.get(c, "")) for c in SUP_RECORD_COLS}
+        rec["學年度"] = rec["學年度"] or get_auto_school_year()
+        rec["診斷日期"] = rec["診斷日期"] or diag_date
+        rec["篩選測驗成績"] = rec["篩選測驗成績"] if _norm_cell(rec["篩選測驗成績"]) else _cell(scores.get((k[0], k[1]), ""))
         for c in ["學年度", "篩選測驗成績"]:
             num = pd.to_numeric(rec[c], errors="coerce")
             if pd.notna(num):
                 rec[c] = _cell(float(num))
         rec[ID_COL] = rid
-        rec[TEACHER_COL] = _norm_cell(r.get("指導教師(核對用)", r.get(TEACHER_COL, "")))
+        rec[TEACHER_COL] = _norm_cell(r.get(teacher_col, ""))
         rows.append(rec)
     return rows
 
@@ -1183,13 +1228,15 @@ def render_data_tools():
             st.rerun()
         except Exception as e:
             st.error(f"❌ 升級失敗（可再按一次）：{e}")
-    f = st.file_uploader("② 上傳「扶助紀錄_待復原清單.xlsx」", type=["xlsx"], key="recovery_file")
+    f = st.file_uploader("② 上傳復原清單或老師填寫表（.xlsx）", type=["xlsx"], key="recovery_file")
     if f:
         try:
             up = pd.read_excel(f, sheet_name=0, dtype=str)
             current = read_sheet("Records", ttl=0).dropna(how="all")
-            rows = build_recovery_rows(up, current)
-            st.write(f"清單共 {len(up)} 筆，其中 **{len(rows)} 筆** 可匯入（其餘已存在）。")
+            settings = read_sheet("Settings", ttl=0)
+            diag = dict(zip(settings["設定項"].map(_norm_cell), settings["設定值"].map(_norm_cell))).get("DiagDate", "")
+            rows = build_recovery_rows(up, current, read_sheet("Students", ttl=0).dropna(how="all"), diag)
+            st.write(f"清單共 {len(up)} 筆，其中 **{len(rows)} 筆** 可匯入（其餘為必填欄位未齊、或已存在而略過）。")
             if rows:
                 st.dataframe(pd.DataFrame(rows).astype(str), use_container_width=True, hide_index=True)
                 if st.button(f"✅ 確認匯入 {len(rows)} 筆到扶助紀錄", type="primary", key="btn_recover"):
@@ -2543,7 +2590,7 @@ else:
                                 if st.button(f"✅ 確認新增 {len(res['new_df'])} 位學生", type="primary", key="roster_confirm_btn"):
                                     roster_saved, added_n = False, 0
                                     try:
-                                        with st.spinner("新增中..."):
+                                        with st.spinner("新增中..."), _get_data_store()["lock"]:
                                             # 寫入前重新讀取最新名單再比對一次，避免覆蓋他人剛做的修改
                                             fresh = prepare_fresh_roster(read_sheet(roster_sheet, ttl=0).dropna(how="all"), roster_sheet)
                                             fresh_res = diff_roster(fresh, up_df)
@@ -2590,7 +2637,7 @@ else:
                                     sel_keys = {chg_keys[i] for i in sel_pos}
                                     roster_saved, upd_n = False, 0
                                     try:
-                                        with st.spinner("更新中..."):
+                                        with st.spinner("更新中..."), _get_data_store()["lock"]:
                                             # 寫入前重新讀取最新名單再比對，只套用仍有差異且已勾選的學生
                                             fresh = prepare_fresh_roster(read_sheet(roster_sheet, ttl=0).dropna(how="all"), roster_sheet)
                                             fresh_res = diff_roster(fresh, up_df)
@@ -2619,13 +2666,16 @@ else:
                     if st.form_submit_button("💾 儲存系統設定"):
                         final_logo_url = sys_logo
                         if new_logo_file: final_logo_url = process_image_to_base64(new_logo_file)
-                        new_settings_df = pd.DataFrame([
-                            {"設定項": "SchoolName", "設定值": new_sys_name},
-                            {"設定項": "LogoLink", "設定值": final_logo_url},
-                            {"設定項": "SchoolYear", "設定值": sys_year}, 
-                            {"設定項": "DiagDate", "設定值": new_sys_date.strftime("%Y/%m/%d")}
-                        ])
-                        write_sheet("Settings", new_settings_df)
+                        # 以試算表最新內容為底，只改這次有變更的項目（讀取失敗會直接停止，不會用預設值覆蓋）
+                        with _get_data_store()["lock"]:
+                            latest = read_sheet("Settings", ttl=0).dropna(how="all")
+                            values = dict(zip(latest["設定項"], latest["設定值"]))
+                            values["SchoolName"] = new_sys_name
+                            values["DiagDate"] = new_sys_date.strftime("%Y/%m/%d")
+                            values.setdefault("SchoolYear", sys_year)
+                            if new_logo_file:
+                                values["LogoLink"] = final_logo_url
+                            write_sheet("Settings", pd.DataFrame({"設定項": list(values), "設定值": list(values.values())}))
                         flash('已儲存！') ; st.rerun()
                 
                 # ==================================================
@@ -2673,6 +2723,12 @@ else:
                         new_df = read_roster_csv(up_file.getvalue())
                         if new_df is None or new_df.empty or any(c not in new_df.columns for c in required):
                             st.error(f"❌ 檔案無資料或缺少欄位：{'、'.join(required)}")
+                            continue
+                        current_cols = read_sheet(sheet, ttl=0).columns
+                        lost = [c for c in current_cols if c not in new_df.columns and c not in (PWD_STAMP, "狀態")
+                                and not str(c).startswith("Unnamed")]
+                        if lost:
+                            st.error(f"❌ 檔案缺少現有欄位：{'、'.join(lost)}。整張取代會清掉這些資料，已拒絕匯入。")
                             continue
                         if sheet == "Users":
                             new_df = new_df.astype(object)
@@ -2804,9 +2860,10 @@ else:
                         with st.expander(f"【{row.get('日期','')}】 {row.get('標題','')}"):
                             st.write(f"{row.get('內容','')}")
                             if st.button("🗑️ 刪除", key=f"del_news_{i}"):
-                                fresh_news = read_sheet("News", ttl=0).dropna(how="all")
-                                same = (fresh_news["標題"].map(_norm_cell) == _norm_cell(row.get("標題"))) & (fresh_news["日期"].map(_norm_cell) == _norm_cell(row.get("日期"))) & (fresh_news["內容"].map(_norm_cell) == _norm_cell(row.get("內容")))
-                                write_sheet("News", fresh_news[~same])
+                                with _get_data_store()["lock"]:
+                                    fresh_news = read_sheet("News", ttl=0).dropna(how="all")
+                                    same = (fresh_news["標題"].map(_norm_cell) == _norm_cell(row.get("標題"))) & (fresh_news["日期"].map(_norm_cell) == _norm_cell(row.get("日期"))) & (fresh_news["內容"].map(_norm_cell) == _norm_cell(row.get("內容")))
+                                    write_sheet("News", fresh_news[~same])
                                 st.rerun()
 
                 st.markdown("---")
